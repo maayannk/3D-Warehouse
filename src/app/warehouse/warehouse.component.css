@@ -1,0 +1,15 @@
+.canvas-container {
+  width: 100vw;
+  height: 100vh;
+  display: block;
+}
+
+.info-panel {
+  position: absolute;
+  background-color: rgba(255, 255, 255, 0.9);
+  padding: 10px;
+  border: 1px solid #333;
+  border-radius: 5px;
+  pointer-events: none; /* allow clicks to pass through */
+  font-family: Arial, sans-serif;
+}
