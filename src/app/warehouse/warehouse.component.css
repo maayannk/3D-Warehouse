@@ -1,15 +1,105 @@
-.canvas-container {
-  width: 100vw;
-  height: 100vh;
+:host {
   display: block;
+  height: 100%;
 }
 
+.toolbar {
+  display: flex;
+  gap: 16px;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px;
+  background: #1f2937;            /* dark slate */
+  color: #fff;
+  border-bottom: 1px solid #111827;
+}
+
+.filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filters button {
+  padding: 6px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: #374151;
+  color: #fff;
+  cursor: pointer;
+}
+.filters button:hover {
+  background: #4b5563;
+}
+
+.counts {
+  margin-left: 8px;
+  opacity: 0.85;
+  font-size: 13px;
+}
+
+.finder {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.finder label {
+  opacity: 0.9;
+  font-size: 13px;
+}
+.finder select,
+.finder input {
+  height: 32px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid #374151;
+  background: #111827;
+  color: #f3f4f6;
+  width: 80px;
+}
+.finder button {
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 0;
+  background: #6d28d9;            /* purple accent */
+  color: #fff;
+  cursor: pointer;
+}
+.finder button:hover {
+  filter: brightness(1.1);
+}
+
+.canvas-container {
+  position: relative;
+  width: 100%;
+  height: calc(100vh - 54px); /* full height minus toolbar */
+  background: #0b1020;        /* deep background for 3D */
+  overflow: hidden;
+}
+
+/* Floating details panel */
 .info-panel {
-  position: absolute;
-  background-color: rgba(255, 255, 255, 0.9);
-  padding: 10px;
-  border: 1px solid #333;
-  border-radius: 5px;
-  pointer-events: none; /* allow clicks to pass through */
-  font-family: Arial, sans-serif;
+  position: fixed;   /* positioned by TS on click */
+  min-width: 180px;
+  background: rgba(17, 24, 39, 0.92);
+  color: #fff;
+  padding: 10px 12px;
+  border-radius: 12px;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.35);
+  pointer-events: none;
+  z-index: 50;
+}
+.info-panel .title {
+  font-weight: 700;
+  margin-bottom: 6px;
+}
+.info-panel .line {
+  font-size: 13px;
+  opacity: 0.95;
+}
+.info-panel .hint {
+  margin-top: 6px;
+  font-size: 11px;
+  opacity: 0.7;
 }

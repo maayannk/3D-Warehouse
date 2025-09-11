@@ -1,7 +1,39 @@
+<!-- Toolbar / Finder -->
+<div class="toolbar">
+  <div class="filters">
+    <span>Filter:</span>
+    <button (click)="setFilter('all')">All (0)</button>
+    <button (click)="setFilter('pallet')">Pallets (1)</button>
+    <button (click)="setFilter('box')">Boxes (2)</button>
+    <span class="counts">
+      • Pallets: {{counts.pallet}} • Boxes: {{counts.box}} • Total: {{counts.total}} • Visible: {{counts.visible}}
+    </span>
+  </div>
+
+  <div class="finder">
+    <label>Zone</label>
+    <select #zoneSel>
+      <option *ngFor="let z of ['Z1','Z2','Z3','Z4','Z5']" [value]="z">{{ z }}</option>
+    </select>
+
+    <label>Row</label>
+    <input #rowSel type="number" min="1" value="1" />
+
+    <label>Col</label>
+    <input #colSel type="number" min="1" value="1" />
+
+    <button (click)="focusRack(zoneSel.value, rowSel.valueAsNumber, colSel.valueAsNumber)">
+      Go to Rack
+    </button>
+  </div>
+</div>
+
+<!-- 3D Canvas Container -->
 <div #canvasContainer class="canvas-container"></div>
 
-<!-- Floating info panel -->
-<div #infoPanel class="info-panel" [style.display]="'none'">
-  <p id="palletName">Pallet: </p>
-  <p id="palletQty">Quantity: </p>
+<!-- Floating info panel for selected item -->
+<div #infoPanel class="info-panel" style="display:none;">
+  <div class="title" id="palletName">PALLET: Z1L1C1</div>
+  <div class="line" id="palletQty">Quantity: 0</div>
+  <div class="hint">Right-click to clear</div>
 </div>

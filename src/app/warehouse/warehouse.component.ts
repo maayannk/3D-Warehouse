@@ -1,160 +1,1032 @@
-import { Component, ElementRef, OnInit, ViewChild } from '@angular/core';
+import {
+  Component,
+  ElementRef,
+  OnDestroy,
+  AfterViewInit,
+  ViewChild,
+  HostListener
+} from '@angular/core';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls';
+import { CSS2DRenderer, CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRenderer';
+
+// ---------------- Types ----------------
+type ItemType = 'pallet' | 'box';
+
+type ItemUserData = {
+  type: ItemType;
+  name: string;                 // e.g., Z1L1C1
+  quantity: number;
+  zoneId?: string;
+  rackName?: string;
+  shelfLevel?: number;
+  columnIndex?: number;
+  baseColor?: THREE.Color;
+};
+
+type ItemMesh = THREE.Mesh<
+  THREE.BufferGeometry,
+  THREE.MeshStandardMaterial,
+  THREE.Object3DEventMap
+> & { userData: ItemUserData };
+
+type ZoneSpec = {
+  id: string;
+  name: string;
+  position: { x: number; z: number };
+  size: { width: number; depth: number };
+  racksGrid: { rows: number; cols: number };
+  spacing: { x: number; z: number };
+  levelsPerRack: number;
+  columnsPerRack: number;
+  color?: number;
+  emptyRacks?: { row: number; col: number }[];
+};
+
+type CellItemResolver = (args: {
+  zoneId: string;
+  rackRow: number;
+  rackCol: number;
+  level: number;
+  column: number;
+}) => ItemType;
+
+type FilterType = 'all' | 'pallet' | 'box';
+
+type RackMeta = {
+  id: string;              // e.g., "Z3-R2C1"
+  zoneId: string;
+  row: number;             // 0-based
+  col: number;             // 0-based
+  group: THREE.Group;      // rack group
+  center: THREE.Vector3;   // world-space center
+};
 
 @Component({
   selector: 'app-warehouse',
   templateUrl: './warehouse.component.html',
   styleUrls: ['./warehouse.component.css']
 })
-export class WarehouseComponent implements OnInit {
-  @ViewChild('canvasContainer', { static: true }) canvasContainer!: ElementRef;
-  @ViewChild('infoPanel', { static: true }) infoPanel!: ElementRef;
+export class WarehouseComponent implements AfterViewInit, OnDestroy {
+  @ViewChild('canvasContainer', { static: true }) canvasContainer!: ElementRef<HTMLDivElement>;
+  @ViewChild('infoPanel', { static: true }) infoPanel!: ElementRef<HTMLDivElement>;
 
-  ngOnInit() {
-    const scene = new THREE.Scene();
-    scene.background = new THREE.Color(0xf0f0f0);
+  // --------- Three.js core ----------
+  private scene!: THREE.Scene;
+  private camera!: THREE.PerspectiveCamera;
+  private renderer!: THREE.WebGLRenderer;
+  private labelRenderer!: CSS2DRenderer;
+  private controls!: InstanceType<typeof OrbitControls>;
+  private raycaster = new THREE.Raycaster();
+  private pointer = new THREE.Vector2();
 
-    const camera = new THREE.PerspectiveCamera(
-      75,
-      window.innerWidth / window.innerHeight,
-      0.1,
-      1000
-    );
-    camera.position.set(15, 10, 25);
+  // --------- Data / scene groupings ----------
+  private zonesGroup!: THREE.Group;
+  private zoneGroups = new Map<string, THREE.Group>();
+  private zonePads = new Map<string, THREE.Mesh>();
+  private zoneColors: number[] = [0xe3f2fd, 0xf3e5f5, 0xe8f5e9, 0xfff8e1, 0xffebee]; // 5 colors
 
-    const renderer = new THREE.WebGLRenderer({ antialias: true });
-    renderer.setSize(window.innerWidth, window.innerHeight);
-    this.canvasContainer.nativeElement.appendChild(renderer.domElement);
+  private items: ItemMesh[] = [];      // both pallets and boxes
+  private hovered: ItemMesh | null = null;
+  private selected: ItemMesh | null = null;
 
-    const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.05;
+  // Rack registry (id -> meta)
+  private rackRegistry = new Map<string, RackMeta>();
+  private makeRackId(zoneId: string, row: number, col: number) {
+    return `${zoneId}-R${row + 1}C${col + 1}`;
+  }
 
-    let autoRotate = true;
-    controls.addEventListener('start', () => autoRotate = false);
-    controls.addEventListener('end', () => autoRotate = true);
+  // Label registries
+  private rackLabels: CSS2DObject[] = [];
+  private zoneLabels: CSS2DObject[] = [];
 
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.7);
-    scene.add(ambientLight);
+  // --------- UI state ----------
+  public filter: FilterType = 'all';
+  public showLegend = true;
+  public counts = { pallet: 0, box: 0, total: 0, visible: 0 };
 
-    const directionalLight = new THREE.DirectionalLight(0xffffff, 0.5);
-    directionalLight.position.set(10, 20, 10);
-    scene.add(directionalLight);
+  // consistent colors per type
+  private typeColors: Record<ItemType, number> = {
+    pallet: 0x4caf50, // green
+    box: 0x2196f3     // blue
+  };
+
+  private animationId: number | null = null;
+  private autoRotate = true;
+  private resizeObserver!: ResizeObserver;
+
+  // ---------------- Lifecycle ----------------
+  ngAfterViewInit(): void {
+    this.initThree();
+    this.buildScene();
+    this.addWarehouseWalls();
+
+
+    const zones: ZoneSpec[] = [
+      {
+        id: 'Z1',
+        name: 'ZONE-1',
+        position: { x: -20, z: 0 },
+        size: { width: 18, depth: 12 },
+        racksGrid: { rows: 2, cols: 3 },
+        spacing: { x: 5, z: 3 },
+        levelsPerRack: 3,
+        columnsPerRack: 3,
+        color: this.zoneColors[0],
+        emptyRacks: [{ row: 0, col: 1 }, { row: 1, col: 2 }]
+      },
+      {
+        id: 'Z2',
+        name: 'ZONE-2',
+        position: { x: 20, z: 0 },
+        size: { width: 18, depth: 12 },
+        racksGrid: { rows: 2, cols: 2 },
+        spacing: { x: 5, z: 3 },
+        levelsPerRack: 4,
+        columnsPerRack: 4,
+        color: this.zoneColors[1]
+      },
+      {
+        id: 'Z3',
+        name: 'ZONE-3',
+        position: { x: 0, z: -20 },
+        size: { width: 20, depth: 14 },
+        racksGrid: { rows: 3, cols: 2 },
+        spacing: { x: 2, z: 4 }, // ensure clear gaps even with 5 columns (rack ~6 wide)
+        levelsPerRack: 4,
+        columnsPerRack: 5,
+        color: this.zoneColors[2],
+        emptyRacks: [{ row: 2, col: 1 }]
+      },
+      {
+        id: 'Z4',
+        name: 'ZONE-4',
+        position: { x: -20, z: 20 },
+        size: { width: 16, depth: 10 },
+        racksGrid: { rows: 2, cols: 4 },
+        spacing: { x: 4, z: 3 },
+        levelsPerRack: 5,
+        columnsPerRack: 2,
+        color: this.zoneColors[3]
+      },
+      {
+        id: 'Z5',
+        name: 'ZONE-5',
+        position: { x: 20, z: 20 },
+        size: { width: 20, depth: 16 },
+        racksGrid: { rows: 3, cols: 3 },
+        spacing: { x: 2, z: 2 },
+        levelsPerRack: 4,
+        columnsPerRack: 3,
+        color: this.zoneColors[4],
+        emptyRacks: [{ row: 1, col: 1 }, { row: 2, col: 0 }]
+      }
+    ];
+
+    this.zonesGroup = new THREE.Group();
+    this.scene.add(this.zonesGroup);
+    this.addZonesFromData(zones);
+
+    // counts + initial filter
+    this.recomputeCounts();
+    this.applyFilter();
+
+    this.addEventListeners();
+    this.start();
+  }
+
+  ngOnDestroy(): void {
+    this.stop();
+    this.dispose();
+  }
+
+  // ---------------- Init & Scene ----------------
+  private initThree(): void {
+    const container = this.canvasContainer.nativeElement;
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(0xf0f0f0);
+
+    const { clientWidth: w, clientHeight: h } = container;
+    this.camera = new THREE.PerspectiveCamera(60, w / h, 0.1, 1000);
+    this.camera.position.set(15, 10, 25);
+
+    this.renderer = new THREE.WebGLRenderer({ antialias: true });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.renderer.setSize(w, h);
+    this.renderer.shadowMap.enabled = true;
+    container.appendChild(this.renderer.domElement);
+
+    this.labelRenderer = new CSS2DRenderer();
+    this.labelRenderer.setSize(w, h);
+    this.labelRenderer.domElement.style.position = 'absolute';
+    this.labelRenderer.domElement.style.top = '0';
+    this.labelRenderer.domElement.style.pointerEvents = 'none';
+    container.appendChild(this.labelRenderer.domElement);
+
+    this.controls = new OrbitControls(this.camera, this.renderer.domElement);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.05;
+    this.controls.enablePan = true;
+    this.controls.minDistance = 5;
+    this.controls.maxDistance = 80;
+    this.controls.maxPolarAngle = Math.PI * 0.49;
+
+    this.controls.addEventListener('start', () => (this.autoRotate = false));
+    this.controls.addEventListener('end', () => (this.autoRotate = true));
+
+    this.renderer.domElement.addEventListener('dblclick', () => {
+      if (!this.hovered) return;
+      const target = this.hovered.position.clone();
+      this.controls.target.lerp(target, 0.35);
+    });
+
+    this.resizeObserver = new ResizeObserver(() => this.onResize());
+    this.resizeObserver.observe(container);
+  }
+
+  private buildScene(): void {
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x444444, 0.6);
+    hemi.position.set(0, 50, 0);
+    this.scene.add(hemi);
+
+    const dir = new THREE.DirectionalLight(0xffffff, 0.8);
+    dir.position.set(10, 20, 10);
+    dir.castShadow = true;
+    dir.shadow.mapSize.set(2048, 2048);
+    this.scene.add(dir);
 
     const floor = new THREE.Mesh(
-      new THREE.PlaneGeometry(50, 50),
-      new THREE.MeshStandardMaterial({ color: 0xcccccc })
+      new THREE.PlaneGeometry(120, 120),
+      new THREE.MeshStandardMaterial({ color: 0xdddddd })
     );
     floor.rotation.x = -Math.PI / 2;
-    scene.add(floor);
+    floor.receiveShadow = true;
+    this.scene.add(floor);
 
-    const raycaster = new THREE.Raycaster();
-    const mouse = new THREE.Vector2();
-    const pallets: THREE.Mesh[] = [];
+    const grid = new THREE.GridHelper(120, 120, 0x666666, 0xcccccc);
+    (grid.material as THREE.Material).transparent = true;
+    (grid.material as THREE.Material).opacity = 0.45;
+    this.scene.add(grid);
 
-    // Create rack with multiple columns
-    function createRack(x: number, z: number, levels: number = 3, columns: number = 3) {
-      const rackGroup = new THREE.Group();
-      const postHeight = levels;
-      const postThickness = 0.1;
-      const rackWidth = columns * 1.2;
-      const rackDepth = 1;
+    const axes = new THREE.AxesHelper(2.5);
+    this.scene.add(axes);
+  }
 
-      const postGeometry = new THREE.BoxGeometry(postThickness, postHeight, postThickness);
-      const beamGeometry = new THREE.BoxGeometry(rackWidth, 0.05, rackDepth);
-      const rackMaterial = new THREE.MeshStandardMaterial({ color: 0x8B4513 });
+  // ---------------- Zones & Racks ----------------
+  private addZonesFromData(zones: ZoneSpec[]): void {
+    zones.forEach((z, idx) => {
+      const grp = this.buildZoneGroup(z, idx);
+      grp.position.set(z.position.x, 0, z.position.z);
+      this.zonesGroup.add(grp);
+      this.zoneGroups.set(z.id, grp);
+    });
+  }
 
-      // Vertical posts
-      const postPositions = [
-        [-rackWidth / 2, postHeight / 2, -rackDepth / 2],
-        [ rackWidth / 2, postHeight / 2, -rackDepth / 2],
-        [-rackWidth / 2, postHeight / 2,  rackDepth / 2],
-        [ rackWidth / 2, postHeight / 2,  rackDepth / 2]
-      ];
-      postPositions.forEach(pos => {
-        const post = new THREE.Mesh(postGeometry, rackMaterial);
-        post.position.set(pos[0] + x, pos[1], pos[2] + z);
-        rackGroup.add(post);
+  private buildZoneGroup(zone: ZoneSpec, colorIndex: number): THREE.Group {
+    const g = new THREE.Group();
+    g.name = `zone:${zone.id}`;
+
+    // Zone pad
+    const padGeo = new THREE.PlaneGeometry(zone.size.width, zone.size.depth);
+    const padMat = new THREE.MeshStandardMaterial({
+      color: zone.color ?? this.zoneColors[colorIndex % this.zoneColors.length],
+      transparent: true,
+      opacity: 0.45
+    });
+    const pad = new THREE.Mesh(padGeo, padMat);
+    pad.rotation.x = -Math.PI / 2;
+    pad.position.y = 0.001;
+    (pad as any).userData = { type: 'zone-pad', zoneId: zone.id, name: zone.name };
+    g.add(pad);
+    this.zonePads.set(zone.id, pad);
+
+    // Outline
+    const edge = new THREE.EdgesGeometry(new THREE.PlaneGeometry(zone.size.width, zone.size.depth));
+    const line = new THREE.LineSegments(
+      edge,
+      new THREE.LineBasicMaterial({ color: 0x666666, transparent: true, opacity: 0.6 })
+    );
+    line.rotation.x = -Math.PI / 2;
+    line.position.y = 0.002;
+    g.add(line);
+
+    // Zone label
+    const lbl = document.createElement('div');
+    lbl.textContent = zone.name;
+    lbl.style.padding = '4px 8px';
+    lbl.style.borderRadius = '8px';
+    lbl.style.background = 'rgba(34,34,34,.75)';
+    lbl.style.color = '#fff';
+    lbl.style.fontWeight = '600';
+    lbl.style.fontSize = '12px';
+    const lblObj = new CSS2DObject(lbl);
+    lblObj.position.set(0, 0.05, -(zone.size.depth / 2) + 0.6);
+    g.add(lblObj);
+    this.zoneLabels.push(lblObj); // track zone label
+
+    // ---- Gap-aware rack placement ----
+    const rackWidth  = zone.columnsPerRack * 1.2; // must match createRackWithMeta()
+    const rackDepth  = 1.2;
+    const gapX       = (zone.spacing?.x ?? 1.5);
+    const gapZ       = (zone.spacing?.z ?? 1.5);
+
+    const dx = rackWidth + gapX; // center-to-center step on X
+    const dz = rackDepth + gapZ; // center-to-center step on Z
+
+    const startX = -((zone.racksGrid.rows - 1) * dx) / 2;
+    const startZ = -((zone.racksGrid.cols - 1) * dz) / 2;
+
+    // Example resolver: alternate types by level
+    const resolver: CellItemResolver = ({ level }) => (level % 2 === 0 ? 'pallet' : 'box');
+
+    for (let r = 0; r < zone.racksGrid.rows; r++) {
+      for (let c = 0; c < zone.racksGrid.cols; c++) {
+        const localX = startX + r * dx;
+        const localZ = startZ + c * dz;
+
+        const isEmpty = zone.emptyRacks?.some(er => er.row === r && er.col === c) ?? false;
+
+        const rack = this.createRackWithMeta(
+          localX,
+          localZ,
+          zone.levelsPerRack,
+          zone.columnsPerRack,
+          zone.id,
+          r,
+          c,
+          resolver,
+          isEmpty
+        );
+
+        // Give the rack a stable id and basic metadata
+        const rackId = this.makeRackId(zone.id, r, c);
+        rack.name = rackId;
+        (rack as any).userData = {
+          ...(rack as any).userData,
+          type: 'rack',
+          zoneId: zone.id,
+          row: r,
+          col: c,
+          rackId
+        };
+
+        // Compute a center point for camera fitting/labeling
+        const bbox = new THREE.Box3().setFromObject(rack);
+        const center = bbox.getCenter(new THREE.Vector3());
+
+        // Save in registry
+        this.rackRegistry.set(rackId, {
+          id: rackId,
+          zoneId: zone.id,
+          row: r,
+          col: c,
+          group: rack,
+          center
+        });
+
+        // Add a small label on top of the rack ("R1C3", 1-based)
+        const rackLblDiv = document.createElement('div');
+        rackLblDiv.textContent = `R${r + 1}C${c + 1}`;
+        rackLblDiv.style.padding = '2px 6px';
+        rackLblDiv.style.borderRadius = '6px';
+        rackLblDiv.style.background = 'rgba(0,0,0,.55)';
+        rackLblDiv.style.color = '#fff';
+        rackLblDiv.style.fontSize = '11px';
+        const rackLbl = new CSS2DObject(rackLblDiv);
+        rackLbl.position.set(center.x - g.position.x, bbox.max.y + 0.2, center.z - g.position.z);
+        rack.add(rackLbl);
+        this.rackLabels.push(rackLbl); // track rack label
+
+        g.add(rack);
+      }
+    }
+    return g;
+  }
+
+  // ---------------- Item creation helpers ----------------
+  private createItemMesh(
+    type: ItemType,
+    color: number,
+    name: string,
+    pos: THREE.Vector3,
+    meta: Omit<ItemUserData, 'type' | 'name' | 'quantity' | 'baseColor'> & { quantity: number }
+  ): ItemMesh {
+    const geometry =
+      type === 'pallet'
+        ? new THREE.BoxGeometry(1, 0.45, 0.9)   // pallet slightly flatter & deeper
+        : new THREE.BoxGeometry(0.6, 0.6, 0.6); // box cubic and smaller
+
+    const mat = new THREE.MeshStandardMaterial({ color, metalness: 0.05, roughness: 0.7 });
+
+    const base = new THREE.Mesh(geometry, mat);
+    base.castShadow = true;
+    base.receiveShadow = true;
+    base.position.copy(pos);
+
+    const { quantity, ...metaRest } = meta;
+
+    (base as any).userData = {
+      type,
+      name,
+      quantity,
+      ...metaRest
+    } as ItemUserData;
+
+    const mesh = base as unknown as ItemMesh;
+    mesh.userData.baseColor = mat.color.clone();
+    return mesh;
+  }
+
+  private createRackWithMeta(
+    x: number,
+    z: number,
+    levels: number,
+    columns: number,
+    zoneId: string,
+    rackRow: number,
+    rackCol: number,
+    resolver: CellItemResolver,
+    isEmpty = false
+  ): THREE.Group {
+    const rackGroup = new THREE.Group();
+    const rackWidth = columns * 1.2;
+    const rackDepth = 1.2;
+
+    const postGeometry = new THREE.BoxGeometry(0.1, levels, 0.1);
+    const beamGeometry = new THREE.BoxGeometry(rackWidth, 0.05, rackDepth);
+    const rackMaterial = new THREE.MeshStandardMaterial({ color: 0x8b4513 });
+
+    const postPositions = [
+      [-rackWidth / 2, levels / 2, -rackDepth / 2],
+      [ rackWidth / 2, levels / 2, -rackDepth / 2],
+      [-rackWidth / 2, levels / 2,  rackDepth / 2],
+      [ rackWidth / 2, levels / 2,  rackDepth / 2]
+    ];
+    postPositions.forEach(pos => {
+      const post = new THREE.Mesh(postGeometry, rackMaterial);
+      post.position.set(pos[0] + x, pos[1], pos[2] + z);
+      rackGroup.add(post);
+    });
+
+    for (let level = 1; level <= levels; level++) {
+      const beam = new THREE.Mesh(beamGeometry, rackMaterial);
+      beam.position.set(x, level - 0.5, z);
+      rackGroup.add(beam);
+
+      if (isEmpty) continue; // <-- skip adding pallets/boxes for empty racks
+
+      for (let c = 0; c < columns; c++) {
+        const type = resolver({ zoneId, rackRow, rackCol, level, column: c });
+
+        const pos = new THREE.Vector3(
+          x - rackWidth / 2 + 0.6 + c * 1.2,
+          type === 'pallet' ? (level - 0.3) : (level - 0.18), // small vertical separation
+          z
+        );
+
+        const name = `${zoneId}L${level}C${c + 1}`;
+        const color = this.typeColors[type];
+
+        const item = this.createItemMesh(type, color, name, pos, {
+          zoneId,
+          rackName: `R@${x}_${z}`,
+          shelfLevel: level,
+          columnIndex: c,
+          quantity: Math.floor(Math.random() * 100) + 1
+        });
+
+        this.items.push(item);
+        rackGroup.add(item);
+      }
+    }
+
+    // Invisible hitbox for picking the rack footprint
+    const hitbox = new THREE.Mesh(
+      new THREE.BoxGeometry(rackWidth, 0.2, rackDepth),
+      new THREE.MeshBasicMaterial({ visible: false })
+    );
+    hitbox.position.set(x, levels / 2, z);
+    (hitbox as any).userData = { type: 'rack-hitbox' };
+    rackGroup.add(hitbox);
+
+    return rackGroup;
+  }
+
+  // ---------------- Interaction ----------------
+  private addEventListeners(): void {
+    const canvas = this.renderer.domElement;
+
+    canvas.addEventListener('pointermove', (e) => {
+      this.updatePointer(e);
+      this.pickHover();
+    });
+
+    canvas.addEventListener('click', (e) => {
+      this.updatePointer(e);
+      this.pickSelect(e);
+      this.checkZonePadClick(e);
+    });
+
+    canvas.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+      this.hideInfoPanel();
+      this.selected = null;
+      this.undimAllZones();
+    });
+  }
+
+  private updatePointer(event: MouseEvent): void {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    this.pointer.set(
+      ((event.clientX - rect.left) / rect.width) * 2 - 1,
+      -((event.clientY - rect.top) / rect.height) * 2 + 1
+    );
+  }
+
+  private pickHover(): void {
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+    const hits = this.raycaster.intersectObjects(this.items.filter(i => i.visible), false);
+    const hit = hits.length ? (hits[0].object as ItemMesh) : null;
+
+    if (hit !== this.hovered) {
+      if (this.hovered) {
+        const mat = this.hovered.material as THREE.MeshStandardMaterial;
+        if (this.hovered.userData.baseColor) mat.color.copy(this.hovered.userData.baseColor);
+      }
+      this.hovered = hit;
+      if (this.hovered) {
+        const mat = this.hovered.material as THREE.MeshStandardMaterial;
+        mat.color.offsetHSL(0, 0, 0.2);
+      }
+    }
+  }
+
+  private pickSelect(event: MouseEvent): void {
+    this.raycaster.setFromCamera(this.pointer, this.camera);
+
+    // 1) Try items first
+    let hits = this.raycaster.intersectObjects(this.items.filter(i => i.visible), false);
+    const panel = this.infoPanel.nativeElement;
+
+    if (hits.length > 0) {
+      const target = hits[0].object as ItemMesh;
+      this.selected = target;
+      panel.style.display = 'block';
+      panel.style.left = `${event.clientX + 12}px`;
+      panel.style.top = `${event.clientY + 12}px`;
+      const nameEl = panel.querySelector('#palletName');
+      const qtyEl = panel.querySelector('#palletQty');
+      if (nameEl) nameEl.textContent = `${target.userData.type.toUpperCase()}: ${target.userData.name}`;
+      if (qtyEl) qtyEl.textContent = `Quantity: ${target.userData.quantity}`;
+      return;
+    }
+
+    // 2) Try racks (their hitboxes) if no item selected
+    const allHitboxes: THREE.Object3D[] = [];
+    this.rackRegistry.forEach(meta => {
+      meta.group.traverse(o => {
+        if ((o as any).userData?.type === 'rack-hitbox') allHitboxes.push(o);
       });
+    });
 
-      const palletGeometry = new THREE.BoxGeometry(1, 0.5, 0.8);
-      const palletColors = [0xff5733, 0x33ff57, 0x3357ff, 0xffff33];
+    hits = this.raycaster.intersectObjects(allHitboxes, false);
+    if (hits.length) {
+      const hitBox = hits[0].object;
+      // climb up to the rack group
+      let rackGroup: THREE.Object3D | null = hitBox;
+      while (rackGroup && rackGroup.parent && !(rackGroup as any).userData?.rackId) {
+        rackGroup = rackGroup.parent;
+      }
+      const rackId = (rackGroup as any)?.userData?.rackId as string | undefined;
+      if (rackId && this.rackRegistry.has(rackId)) {
+        this.focusRackById(rackId);
+      }
+      return;
+    }
 
-      for (let i = 1; i <= levels; i++) {
-        // Beam
-        const beam = new THREE.Mesh(beamGeometry, rackMaterial);
-        beam.position.set(x, i - 0.5, z);
-        rackGroup.add(beam);
+    // 3) Otherwise clear selection
+    this.selected = null;
+    this.hideInfoPanel();
+  }
 
-        // Multiple columns
-        for (let c = 0; c < columns; c++) {
-          const palletMaterial = new THREE.MeshStandardMaterial({
-            color: palletColors[Math.floor(Math.random() * palletColors.length)]
+  private hideInfoPanel(): void {
+    this.infoPanel.nativeElement.style.display = 'none';
+  }
+
+  // Zone pad click -> focus that zone (and dim others)
+  private checkZonePadClick(e: MouseEvent): void {
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+    const y = -((e.clientY - rect.top) / rect.height) * 2 + 1;
+
+    this.raycaster.setFromCamera(new THREE.Vector2(x, y), this.camera);
+    const pads = Array.from(this.zonePads.values());
+    const padHits = this.raycaster.intersectObjects(pads, false);
+
+    if (!padHits.length) {
+      // No zone pad: reset any dimming
+      this.undimAllZones();
+      return;
+    }
+
+    const pad = padHits[0].object as THREE.Mesh;
+    const { zoneId } = (pad as any).userData || {};
+    if (!zoneId || !this.zoneGroups.has(zoneId)) return;
+
+    const zoneGroup = this.zoneGroups.get(zoneId)!;
+    this.fitCameraToObject(zoneGroup, 1.25);
+
+    // Dim others
+    this.zoneGroups.forEach((zg, id) => {
+      const dim = id !== zoneId;
+      zg.traverse(o => {
+        const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+        if (!m) return;
+        if (Array.isArray(m)) {
+          m.forEach(mm => {
+            (mm as any).transparent = true;
+            (mm as any).opacity = dim ? 0.35 : 1;
           });
-          const pallet = new THREE.Mesh(palletGeometry, palletMaterial);
-          pallet.position.set(x - rackWidth / 2 + 0.6 + c * 1.2, i - 0.25, z);
+        } else {
+          (m as any).transparent = true;
+          (m as any).opacity = dim ? 0.35 : 1;
+        }
+      });
+    });
+  }
 
-          // Metadata
-          (pallet as any).data = {
-            name: `Pallet L${i}C${c+1}`,
-            quantity: Math.floor(Math.random() * 100) + 1
-          };
+  private undimAllZones(): void {
+    this.zoneGroups.forEach((zg) => {
+      zg.traverse(o => {
+        const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+        if (!m) return;
+        if (Array.isArray(m)) {
+          m.forEach(mm => {
+            (mm as any).transparent = true;
+            (mm as any).opacity = 1;
+          });
+        } else {
+          (m as any).transparent = true;
+          (m as any).opacity = 1;
+        }
+      });
+    });
+  }
 
-          pallets.push(pallet);
-          rackGroup.add(pallet);
+  // ---------------- Camera Fit ----------------
+  private fitCameraToObject(obj: THREE.Object3D, offset = 1.4): void {
+    const box = new THREE.Box3().setFromObject(obj);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+
+    const maxDim = Math.max(size.x, size.y, size.z);
+    const fov = this.camera.fov * (Math.PI / 180);
+    const cameraZ = Math.abs((maxDim / 2) / Math.tan(fov / 2)) * offset;
+
+    this.controls.target.copy(center);
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.camera.position.copy(center.clone().add(dir.multiplyScalar(cameraZ)));
+    this.camera.updateProjectionMatrix();
+  }
+
+  // ---------------- Label visibility by view angle ----------------
+  private updateLabelVisibility(): void {
+    const dir = new THREE.Vector3();
+    this.camera.getWorldDirection(dir);
+
+    // When looking from above, dir.y is strongly negative (camera looking downward).
+    const lookingDown = dir.y < -0.75; // adjust threshold to taste
+
+    // Hide rack labels in top view; zone labels stay visible
+    for (const rl of this.rackLabels) rl.visible = !lookingDown;
+    for (const zl of this.zoneLabels) zl.visible = true;
+  }
+
+  // ---------------- Render Loop ----------------
+  private start(): void {
+    const loop = () => {
+      if (this.autoRotate) this.scene.rotation.y += 0.0012;
+      this.controls.update();
+      this.updateLabelVisibility(); // keep labels in sync with camera angle
+      this.renderer.render(this.scene, this.camera);
+      this.labelRenderer.render(this.scene, this.camera);
+      this.animationId = requestAnimationFrame(loop);
+    };
+    loop();
+  }
+
+  private stop(): void {
+    if (this.animationId !== null) {
+      cancelAnimationFrame(this.animationId);
+      this.animationId = null;
+    }
+  }
+
+  // ---------------- Filter + Legend ----------------
+  public setFilter(next: FilterType): void {
+    if (this.filter === next) return;
+    this.filter = next;
+    this.applyFilter();
+  }
+
+  private applyFilter(): void {
+    const filter = this.filter;
+    let visibleCount = 0;
+
+    for (const it of this.items) {
+      const shouldShow = filter === 'all' ? true : it.userData.type === filter;
+      it.visible = shouldShow;
+      if (shouldShow) visibleCount++;
+    }
+
+    this.counts.visible = visibleCount;
+    if (this.hovered && !this.hovered.visible) {
+      const mat = this.hovered.material as THREE.MeshStandardMaterial;
+      if (this.hovered.userData.baseColor) mat.color.copy(this.hovered.userData.baseColor);
+      this.hovered = null;
+    }
+    if (this.selected && !this.selected.visible) {
+      this.selected = null;
+      this.hideInfoPanel();
+    }
+  }
+
+  private recomputeCounts(): void {
+    const pallet = this.items.filter(i => i.userData.type === 'pallet').length;
+    const box = this.items.filter(i => i.userData.type === 'box').length;
+    this.counts = { pallet, box, total: pallet + box, visible: 0 };
+  }
+
+  // ---------------- Public helpers for racks ----------------
+  /** Return all racks inside a zone, sorted by row/col (0-based in meta). */
+  public listRacksInZone(zoneId: string): RackMeta[] {
+    return [...this.rackRegistry.values()]
+      .filter(m => m.zoneId === zoneId)
+      .sort((a, b) => (a.row - b.row) || (a.col - b.col));
+  }
+
+  /** Focus the camera on a rack by (zoneId, row, col). Row/col are 1-based here for convenience. */
+  public focusRack(zoneId: string, row1: number, col1: number): boolean {
+    const rackId = this.makeRackId(zoneId, row1 - 1, col1 - 1);
+    const meta = this.rackRegistry.get(rackId);
+    if (!meta) return false;
+    this.fitCameraToObject(meta.group, 1.25);
+
+    // Optional: also dim other zones like when clicking a zone pad
+    this.zoneGroups.forEach((zg, id) => {
+      const dim = id !== zoneId;
+      zg.traverse(o => {
+        const m = (o as THREE.Mesh).material as THREE.Material | THREE.Material[] | undefined;
+        if (!m) return;
+        if (Array.isArray(m)) {
+          m.forEach(mm => { (mm as any).transparent = true; (mm as any).opacity = dim ? 0.35 : 1; });
+        } else {
+          (m as any).transparent = true; (m as any).opacity = dim ? 0.35 : 1;
+        }
+      });
+    });
+
+    return true;
+  }
+
+  /** Focus by full rackId like "Z3-R2C1". Handy for direct search. */
+  public focusRackById(rackId: string): boolean {
+    const meta = this.rackRegistry.get(rackId);
+    if (!meta) return false;
+    this.fitCameraToObject(meta.group, 1.25);
+    return true;
+  }
+  // ---------------- Perimeter walls + door ----------------
+/**
+ * Builds three solid perimeter walls (north, west, east) and a south wall
+ * with a central door opening (split into left/right segments + a header).
+ * Dimensions match the floor (120 x 120) defined in buildScene().
+ */
+private addWarehouseWalls(): void {
+  // ===== Floor reference (matches your buildScene) =====
+  const FLOOR_WIDTH  = 120; // X span
+  const FLOOR_DEPTH  = 120; // Z span
+
+  // ===== Extend wall length by +10m beyond the floor =====
+  const EXTRA_LENGTH = 10;  // <-- as requested (example: 10 m)
+
+  // ===== Wall + Door =====
+  const WALL_HEIGHT      = 6;     // keep your height
+  const WALL_THICKNESS   = 0.35;  // visual thickness (brick depth)
+  const DOOR_WIDTH       = 6;     // keep your door
+  const DOOR_HEIGHT      = 3;
+
+  const halfW = FLOOR_WIDTH / 2;
+  const halfD = FLOOR_DEPTH / 2;
+
+  // ===== Brick Units (choose larger bricks for perf) =====
+  // Stretcher bond bricks
+  const BRICK_W  = 0.50;  // along wall length
+  const BRICK_H  = 0.25;  // course height
+  const BRICK_D  = 0.25;  // wall depth (thickness)
+  const MORTAR_H = 0.02;  // vertical joint (between courses)
+  const MORTAR_V = 0.02;  // vertical joint (between bricks)
+  const BACKER_THICKNESS = 0.01; // thin mortar “plane” behind bricks
+
+  // Materials
+  const brickMat = new THREE.MeshStandardMaterial({
+    color: 0xa55243, roughness: 0.95, metalness: 0.0
+  });
+  const mortarMat = new THREE.MeshStandardMaterial({
+    color: 0xd7d7d7, roughness: 1.0, metalness: 0.0
+  });
+
+  // Frame (your original visuals retained)
+  const frameMat = new THREE.MeshStandardMaterial({ color: 0x90a4ae, metalness: 0, roughness: 0.9 });
+  const frameThickness = 0.08;
+  const frameDepth = WALL_THICKNESS + 0.02;
+
+  const mkFrame = (w: number, h: number): THREE.Mesh => {
+    const g = new THREE.BoxGeometry(w, h, frameDepth);
+    const m = frameMat.clone();
+    const mesh = new THREE.Mesh(g, m);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
+    return mesh;
+  };
+
+  // ---------- Brick builders ----------
+  const buildBrickSegment = (segmentLength: number, segmentHeight: number) => {
+    const effCourseH = BRICK_H + MORTAR_H;
+    const courses = Math.max(1, Math.floor((segmentHeight + MORTAR_H) / effCourseH));
+
+    const effBrickW = BRICK_W + MORTAR_V;
+    const bricksPerFullRow = Math.max(1, Math.floor((segmentLength - MORTAR_V) / effBrickW));
+    const usedLength = bricksPerFullRow * effBrickW - MORTAR_V;
+    const sideMargin = (segmentLength - usedLength) / 2;
+
+    const geom = new THREE.BoxGeometry(BRICK_W, BRICK_H, BRICK_D);
+    const totalInstances = courses * bricksPerFullRow;
+    const inst = new THREE.InstancedMesh(geom, brickMat, totalInstances);
+    inst.castShadow = true;
+    inst.receiveShadow = true;
+
+    const dummy = new THREE.Object3D();
+    let idx = 0;
+
+    for (let r = 0; r < courses; r++) {
+      const y = (BRICK_H / 2) + r * effCourseH; // base at y=0
+      const stagger = (r % 2 === 1) ? BRICK_W / 2 : 0; // stretcher bond
+
+      for (let c = 0; c < bricksPerFullRow; c++) {
+        const x = -segmentLength / 2 + sideMargin + stagger + (BRICK_W / 2) + c * effBrickW;
+        if (x + BRICK_W / 2 > segmentLength / 2) continue; // trim overflow
+        dummy.position.set(x, y, 0);
+        dummy.rotation.set(0, 0, 0);
+        dummy.updateMatrix();
+        inst.setMatrixAt(idx++, dummy.matrix);
+      }
+    }
+    inst.count = idx;
+    inst.instanceMatrix.needsUpdate = true;
+    return inst;
+  };
+
+  // Add a brick wall segment of given length/height at position with yaw rotation
+  const addWallSegment = (
+    length: number,
+    height: number,
+    position: THREE.Vector3,
+    yawRad: number
+  ) => {
+    const group = new THREE.Group();
+
+    // Mortar backer (flat plane behind bricks so the gaps read as mortar)
+    const backer = new THREE.Mesh(new THREE.PlaneGeometry(length, height), mortarMat);
+    backer.receiveShadow = true;
+    backer.position.set(0, height / 2, - (BRICK_D / 2 + BACKER_THICKNESS / 2));
+
+    // Bricks
+    const bricks = buildBrickSegment(length, height);
+    bricks.position.set(0, 0, -BRICK_D / 2);
+
+    group.position.copy(position);
+    group.rotation.y = yawRad;
+    group.add(backer);
+    group.add(bricks);
+    this.scene.add(group);
+
+    return group;
+  };
+
+  // ---------- Build the four walls (N/E/W full; S split for door) ----------
+
+  // NORTH wall (runs along X), extended by +10 m
+  const northLen = FLOOR_WIDTH + EXTRA_LENGTH;
+  addWallSegment(northLen, WALL_HEIGHT, new THREE.Vector3(0, 0, -halfD - EXTRA_LENGTH / 2), 0);
+
+  // EAST wall (runs along Z), extended by +10 m
+  const eastLen = FLOOR_DEPTH + EXTRA_LENGTH;
+  addWallSegment(eastLen, WALL_HEIGHT, new THREE.Vector3(halfW + EXTRA_LENGTH / 2, 0, 0), Math.PI / 2);
+
+  // WEST wall
+  addWallSegment(eastLen, WALL_HEIGHT, new THREE.Vector3(-halfW - EXTRA_LENGTH / 2, 0, 0), Math.PI / 2);
+
+  // SOUTH wall with centered door
+  const southZ = halfD + EXTRA_LENGTH / 2;
+
+  // Keep the door centered relative to the floor span (looks best)
+  // Total south run is (FLOOR_WIDTH + EXTRA_LENGTH).
+  // Split into left + door + right, where left/right are symmetric.
+  const southTotalLen = FLOOR_WIDTH + EXTRA_LENGTH;
+  const sideLen = (southTotalLen - DOOR_WIDTH) / 2;
+
+  // Left segment
+  addWallSegment(
+    sideLen, WALL_HEIGHT,
+    new THREE.Vector3(- (DOOR_WIDTH / 2 + sideLen / 2), 0, southZ),
+    0
+  );
+
+  // Right segment
+  addWallSegment(
+    sideLen, WALL_HEIGHT,
+    new THREE.Vector3(  (DOOR_WIDTH / 2 + sideLen / 2), 0, southZ),
+    0
+  );
+
+  // Header above the door
+  const headerH = Math.max(0, WALL_HEIGHT - DOOR_HEIGHT);
+  if (headerH > 0) {
+    addWallSegment(
+      DOOR_WIDTH, headerH,
+      new THREE.Vector3(0, DOOR_HEIGHT, southZ),
+      0
+    );
+  }
+
+  // ---------- Door frame visuals (kept from your original) ----------
+  const jambL = mkFrame(frameThickness, DOOR_HEIGHT);
+  jambL.position.set(-DOOR_WIDTH / 2, DOOR_HEIGHT / 2, southZ);
+  this.scene.add(jambL);
+
+  const jambR = mkFrame(frameThickness, DOOR_HEIGHT);
+  jambR.position.set(DOOR_WIDTH / 2, DOOR_HEIGHT / 2, southZ);
+  this.scene.add(jambR);
+
+  const lintel = mkFrame(DOOR_WIDTH, frameThickness);
+  lintel.position.set(0, DOOR_HEIGHT, southZ);
+  this.scene.add(lintel);
+
+  const threshold = new THREE.Mesh(
+    new THREE.BoxGeometry(DOOR_WIDTH, 0.05, frameDepth),
+    frameMat
+  );
+  threshold.position.set(0, 0.025, southZ);
+  threshold.receiveShadow = true;
+  this.scene.add(threshold);
+}
+
+
+  // ---------------- Keyboard shortcuts ----------------
+  @HostListener('window:keydown', ['$event'])
+  onKey(e: KeyboardEvent) {
+    if (e.key === '0') this.setFilter('all');
+    if (e.key === '1') this.setFilter('pallet');
+    if (e.key === '2') this.setFilter('box');
+  }
+
+  // ---------------- Resize & Cleanup ----------------
+  private onResize(): void {
+    const container = this.canvasContainer.nativeElement;
+    const w = container.clientWidth || window.innerWidth;
+    const h = container.clientHeight || window.innerHeight;
+
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+
+    this.renderer.setSize(w, h);
+    this.labelRenderer.setSize(w, h);
+  }
+
+  private dispose(): void {
+    this.resizeObserver?.disconnect();
+    this.controls?.dispose();
+    this.renderer?.dispose();
+
+    this.scene.traverse((obj) => {
+      const mesh = obj as THREE.Mesh;
+      if (mesh.isMesh) {
+        mesh.geometry?.dispose?.();
+        if (Array.isArray(mesh.material)) {
+          mesh.material.forEach((m) => (m as any)?.dispose?.());
+        } else {
+          (mesh.material as any)?.dispose?.();
         }
       }
-
-      return rackGroup;
-    }
-
-    // Create racks in grid
-    const rows = 3;
-    const cols = 3;
-    const spacingX = 5;
-    const spacingZ = 3;
-
-    for (let i = 0; i < rows; i++) {
-      for (let j = 0; j < cols; j++) {
-        const rack = createRack(i * spacingX, j * spacingZ, 3, 3); // 3 levels, 3 columns
-        scene.add(rack);
-      }
-    }
-
-    // Click handler for info panel
-    window.addEventListener('click', (event) => {
-      mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
-      mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
-
-      raycaster.setFromCamera(mouse, camera);
-      const intersects = raycaster.intersectObjects(pallets);
-      const panel = this.infoPanel.nativeElement as HTMLDivElement;
-
-      if (intersects.length > 0) {
-        const selected = intersects[0].object as any;
-        panel.style.display = 'block';
-        panel.style.left = `${event.clientX + 10}px`;
-        panel.style.top = `${event.clientY + 10}px`;
-        panel.querySelector('#palletName')!.textContent = `Pallet: ${selected.data.name}`;
-        panel.querySelector('#palletQty')!.textContent = `Quantity: ${selected.data.quantity}`;
-      } else {
-        panel.style.display = 'none';
-      }
     });
 
-    const animate = () => {
-      requestAnimationFrame(animate);
-      if (autoRotate) scene.rotation.y += 0.001;
-      controls.update();
-      renderer.render(scene, camera);
-    };
-    animate();
-
-    window.addEventListener('resize', () => {
-      camera.aspect = window.innerWidth / window.innerHeight;
-      camera.updateProjectionMatrix();
-      renderer.setSize(window.innerWidth, window.innerHeight);
-    });
+    const container = this.canvasContainer.nativeElement;
+    if (this.renderer?.domElement?.parentElement === container) {
+      container.removeChild(this.renderer.domElement);
+    }
+    if (this.labelRenderer?.domElement?.parentElement === container) {
+      container.removeChild(this.labelRenderer.domElement);
+    }
   }
 }
