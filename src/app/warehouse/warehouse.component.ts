@@ -121,7 +121,6 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
     this.buildScene();
     this.addWarehouseWalls();
 
-
     const zones: ZoneSpec[] = [
       {
         id: 'Z1',
@@ -152,7 +151,7 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
         position: { x: 0, z: -20 },
         size: { width: 20, depth: 14 },
         racksGrid: { rows: 3, cols: 2 },
-        spacing: { x: 2, z: 4 }, // ensure clear gaps even with 5 columns (rack ~6 wide)
+        spacing: { x: 2, z: 4 }, // ensure clear gaps even with 5 columns
         levelsPerRack: 4,
         columnsPerRack: 5,
         color: this.zoneColors[2],
@@ -207,7 +206,7 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
     this.scene.background = new THREE.Color(0xf0f0f0);
 
     const { clientWidth: w, clientHeight: h } = container;
-    this.camera = new THREE.PerspectiveCamera(60, w / h, 0.1, 1000);
+    this.camera = new THREE.PerspectiveCamera(60, w / h, 0.1, 2000); // farther 'far' plane
     this.camera.position.set(15, 10, 25);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -227,8 +226,9 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.05;
     this.controls.enablePan = true;
-    this.controls.minDistance = 5;
-    this.controls.maxDistance = 80;
+    this.controls.enableZoom = true;     // explicit
+    this.controls.minDistance = 3;
+    this.controls.maxDistance = 400;     // allow zooming way out
     this.controls.maxPolarAngle = Math.PI * 0.49;
 
     this.controls.addEventListener('start', () => (this.autoRotate = false));
@@ -413,8 +413,8 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
   ): ItemMesh {
     const geometry =
       type === 'pallet'
-        ? new THREE.BoxGeometry(1, 0.45, 0.9)   // pallet slightly flatter & deeper
-        : new THREE.BoxGeometry(0.6, 0.6, 0.6); // box cubic and smaller
+        ? new THREE.BoxGeometry(1, 0.45, 0.9)
+        : new THREE.BoxGeometry(0.6, 0.6, 0.6);
 
     const mat = new THREE.MeshStandardMaterial({ color, metalness: 0.05, roughness: 0.7 });
 
@@ -473,14 +473,14 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
       beam.position.set(x, level - 0.5, z);
       rackGroup.add(beam);
 
-      if (isEmpty) continue; // <-- skip adding pallets/boxes for empty racks
+      if (isEmpty) continue;
 
       for (let c = 0; c < columns; c++) {
         const type = resolver({ zoneId, rackRow, rackCol, level, column: c });
 
         const pos = new THREE.Vector3(
           x - rackWidth / 2 + 0.6 + c * 1.2,
-          type === 'pallet' ? (level - 0.3) : (level - 0.18), // small vertical separation
+          type === 'pallet' ? (level - 0.3) : (level - 0.18),
           z
         );
 
@@ -689,6 +689,21 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
     this.camera.updateProjectionMatrix();
   }
 
+  // Fit the whole scene (walls + racks), hotkey 'F'
+  private fitAll(offset = 1.3): void {
+    const box = new THREE.Box3().setFromObject(this.scene);
+    const size = box.getSize(new THREE.Vector3());
+    const center = box.getCenter(new THREE.Vector3());
+    const maxDim = Math.max(size.x, size.y, size.z);
+    const fov = this.camera.fov * (Math.PI / 180);
+    const dist = Math.abs((maxDim / 2) / Math.tan(fov / 2)) * offset;
+
+    this.controls.target.copy(center);
+    const dir = this.camera.position.clone().sub(this.controls.target).normalize();
+    this.camera.position.copy(center.clone().add(dir.multiplyScalar(dist)));
+    this.camera.updateProjectionMatrix();
+  }
+
   // ---------------- Label visibility by view angle ----------------
   private updateLabelVisibility(): void {
     const dir = new THREE.Vector3();
@@ -796,86 +811,71 @@ export class WarehouseComponent implements AfterViewInit, OnDestroy {
     this.fitCameraToObject(meta.group, 1.25);
     return true;
   }
-  // ---------------- Perimeter walls + door ----------------
-/**
- * Builds three solid perimeter walls (north, west, east) and a south wall
- * with a central door opening (split into left/right segments + a header).
- * Dimensions match the floor (120 x 120) defined in buildScene().
- */
+
+  // ---------------- Perimeter brick walls + ONE gate (south) + ONE gate (east) ----------------
 private addWarehouseWalls(): void {
-  // ===== Floor reference (matches your buildScene) =====
+  // ===== Floor reference =====
   const FLOOR_WIDTH  = 120; // X span
   const FLOOR_DEPTH  = 120; // Z span
 
-  // ===== Extend wall length by +10m beyond the floor =====
-  const EXTRA_LENGTH = 10;  // <-- as requested (example: 10 m)
+  // ===== Bigger walls =====
+  const EXTRA_LENGTH = 20;  // extends each wall beyond the floor
+  const WALL_HEIGHT  = 9;   // taller walls
+  const WALL_DEPTH   = 0.35;
 
-  // ===== Wall + Door =====
-  const WALL_HEIGHT      = 6;     // keep your height
-  const WALL_THICKNESS   = 0.35;  // visual thickness (brick depth)
-  const DOOR_WIDTH       = 6;     // keep your door
-  const DOOR_HEIGHT      = 3;
+  // ===== One gate on SOUTH, one on EAST =====
+  const DOOR_WIDTH   = 7;
+  const DOOR_HEIGHT  = 4;
 
   const halfW = FLOOR_WIDTH / 2;
   const halfD = FLOOR_DEPTH / 2;
 
-  // ===== Brick Units (choose larger bricks for perf) =====
-  // Stretcher bond bricks
-  const BRICK_W  = 0.50;  // along wall length
-  const BRICK_H  = 0.25;  // course height
-  const BRICK_D  = 0.25;  // wall depth (thickness)
-  const MORTAR_H = 0.02;  // vertical joint (between courses)
-  const MORTAR_V = 0.02;  // vertical joint (between bricks)
-  const BACKER_THICKNESS = 0.01; // thin mortar “plane” behind bricks
+  const southZ =  halfD + EXTRA_LENGTH / 2; // SOUTH wall world Z
+  const eastX  =  halfW + EXTRA_LENGTH / 2; // EAST wall world X
 
-  // Materials
-  const brickMat = new THREE.MeshStandardMaterial({
-    color: 0xa55243, roughness: 0.95, metalness: 0.0
-  });
-  const mortarMat = new THREE.MeshStandardMaterial({
-    color: 0xd7d7d7, roughness: 1.0, metalness: 0.0
-  });
+  // ===== Brick unit (instanced) =====
+  const BRICK_W  = 0.5;
+  const BRICK_H  = 0.25;
+  const BRICK_D  = 0.25;
+  const MORTAR_H = 0.02;
+  const MORTAR_V = 0.02;
+  const BACKER_THICKNESS = 0.01;
 
-  // Frame (your original visuals retained)
-  const frameMat = new THREE.MeshStandardMaterial({ color: 0x90a4ae, metalness: 0, roughness: 0.9 });
+  const brickMat = new THREE.MeshStandardMaterial({ color: 0xa55243, roughness: 0.95, metalness: 0 });
+  const mortarMat = new THREE.MeshStandardMaterial({ color: 0xd7d7d7, roughness: 1.0,  metalness: 0 });
+  const frameMat  = new THREE.MeshStandardMaterial({ color: 0x90a4ae, roughness: 0.9,  metalness: 0 });
+
   const frameThickness = 0.08;
-  const frameDepth = WALL_THICKNESS + 0.02;
-
+  const frameDepth     = WALL_DEPTH + 0.02;
   const mkFrame = (w: number, h: number): THREE.Mesh => {
     const g = new THREE.BoxGeometry(w, h, frameDepth);
-    const m = frameMat.clone();
-    const mesh = new THREE.Mesh(g, m);
-    mesh.castShadow = true;
-    mesh.receiveShadow = true;
+    const mesh = new THREE.Mesh(g, frameMat);
+    mesh.castShadow = true; mesh.receiveShadow = true;
     return mesh;
   };
 
-  // ---------- Brick builders ----------
+  // ---- builder: brick instanced segment ----
   const buildBrickSegment = (segmentLength: number, segmentHeight: number) => {
     const effCourseH = BRICK_H + MORTAR_H;
     const courses = Math.max(1, Math.floor((segmentHeight + MORTAR_H) / effCourseH));
-
     const effBrickW = BRICK_W + MORTAR_V;
-    const bricksPerFullRow = Math.max(1, Math.floor((segmentLength - MORTAR_V) / effBrickW));
-    const usedLength = bricksPerFullRow * effBrickW - MORTAR_V;
-    const sideMargin = (segmentLength - usedLength) / 2;
+    const bricksPerRow = Math.max(1, Math.floor((segmentLength - MORTAR_V) / effBrickW));
+    const usedLen = bricksPerRow * effBrickW - MORTAR_V;
+    const sideMargin = (segmentLength - usedLen) / 2;
 
     const geom = new THREE.BoxGeometry(BRICK_W, BRICK_H, BRICK_D);
-    const totalInstances = courses * bricksPerFullRow;
-    const inst = new THREE.InstancedMesh(geom, brickMat, totalInstances);
-    inst.castShadow = true;
-    inst.receiveShadow = true;
+    const total = courses * bricksPerRow;
+    const inst = new THREE.InstancedMesh(geom, brickMat, total);
+    inst.castShadow = true; inst.receiveShadow = true;
 
     const dummy = new THREE.Object3D();
     let idx = 0;
-
     for (let r = 0; r < courses; r++) {
-      const y = (BRICK_H / 2) + r * effCourseH; // base at y=0
-      const stagger = (r % 2 === 1) ? BRICK_W / 2 : 0; // stretcher bond
-
-      for (let c = 0; c < bricksPerFullRow; c++) {
+      const y = (BRICK_H / 2) + r * effCourseH;
+      const stagger = (r % 2 === 1) ? BRICK_W / 2 : 0;
+      for (let c = 0; c < bricksPerRow; c++) {
         const x = -segmentLength / 2 + sideMargin + stagger + (BRICK_W / 2) + c * effBrickW;
-        if (x + BRICK_W / 2 > segmentLength / 2) continue; // trim overflow
+        if (x + BRICK_W / 2 > segmentLength / 2) continue;
         dummy.position.set(x, y, 0);
         dummy.rotation.set(0, 0, 0);
         dummy.updateMatrix();
@@ -887,99 +887,353 @@ private addWarehouseWalls(): void {
     return inst;
   };
 
-  // Add a brick wall segment of given length/height at position with yaw rotation
-  const addWallSegment = (
-    length: number,
-    height: number,
-    position: THREE.Vector3,
-    yawRad: number
-  ) => {
+  // ---- builder: add straight segment at position with yaw ----
+  const addWallSegment = (length: number, height: number, position: THREE.Vector3, yawRad: number) => {
     const group = new THREE.Group();
-
-    // Mortar backer (flat plane behind bricks so the gaps read as mortar)
     const backer = new THREE.Mesh(new THREE.PlaneGeometry(length, height), mortarMat);
     backer.receiveShadow = true;
-    backer.position.set(0, height / 2, - (BRICK_D / 2 + BACKER_THICKNESS / 2));
-
-    // Bricks
+    backer.position.set(0, height / 2, -(BRICK_D / 2 + BACKER_THICKNESS / 2));
     const bricks = buildBrickSegment(length, height);
     bricks.position.set(0, 0, -BRICK_D / 2);
-
     group.position.copy(position);
     group.rotation.y = yawRad;
-    group.add(backer);
-    group.add(bricks);
+    group.add(backer); group.add(bricks);
     this.scene.add(group);
-
     return group;
   };
 
-  // ---------- Build the four walls (N/E/W full; S split for door) ----------
+  // ---- helpers: openings along X (SOUTH) and along Z (EAST) ----
+  const addWallWithOpeningsX = (
+    totalLength: number,
+    height: number,
+    worldZ: number,
+    openings: { centerX: number; width: number; }[]
+  ) => {
+    const half = totalLength / 2;
+    const sorted = openings
+      .map(o => ({ start: o.centerX - o.width / 2, end: o.centerX + o.width / 2 }))
+      .sort((a, b) => a.start - b.start);
 
-  // NORTH wall (runs along X), extended by +10 m
+    const clamped: { start: number; end: number }[] = [];
+    for (const o of sorted) {
+      const s = Math.max(-half, o.start);
+      const e = Math.min( half, o.end);
+      if (e <= s) continue;
+      if (!clamped.length || s > clamped[clamped.length - 1].end) clamped.push({ start: s, end: e });
+      else clamped[clamped.length - 1].end = Math.max(clamped[clamped.length - 1].end, e);
+    }
+
+    let cursor = -half;
+    for (const o of clamped) {
+      if (o.start > cursor) {
+        const len = o.start - cursor;
+        addWallSegment(len, height, new THREE.Vector3(cursor + len / 2, 0, worldZ), 0);
+      }
+      const headerH = Math.max(0, height - DOOR_HEIGHT);
+      if (headerH > 0) {
+        addWallSegment(o.end - o.start, headerH, new THREE.Vector3((o.start + o.end) / 2, DOOR_HEIGHT, worldZ), 0);
+      }
+      cursor = o.end;
+    }
+    if (cursor < half) {
+      const len = half - cursor;
+      addWallSegment(len, height, new THREE.Vector3(cursor + len / 2, 0, worldZ), 0);
+    }
+  };
+
+  const addWallWithOpeningsZ = (
+    totalLength: number,
+    height: number,
+    worldX: number,
+    openings: { centerZ: number; width: number; }[]
+  ) => {
+    const half = totalLength / 2;
+    const sorted = openings
+      .map(o => ({ start: o.centerZ - o.width / 2, end: o.centerZ + o.width / 2 }))
+      .sort((a, b) => a.start - b.start);
+
+    const clamped: { start: number; end: number }[] = [];
+    for (const o of sorted) {
+      const s = Math.max(-half, o.start);
+      const e = Math.min( half, o.end);
+      if (e <= s) continue;
+      if (!clamped.length || s > clamped[clamped.length - 1].end) clamped.push({ start: s, end: e });
+      else clamped[clamped.length - 1].end = Math.max(clamped[clamped.length - 1].end, e);
+    }
+
+    let cursor = -half;
+    for (const o of clamped) {
+      if (o.start > cursor) {
+        const len = o.start - cursor;
+        addWallSegment(len, height, new THREE.Vector3(worldX, 0, cursor + len / 2), Math.PI / 2);
+      }
+      const headerH = Math.max(0, height - DOOR_HEIGHT);
+      if (headerH > 0) {
+        addWallSegment(o.end - o.start, headerH, new THREE.Vector3(worldX, DOOR_HEIGHT, (o.start + o.end) / 2), Math.PI / 2);
+      }
+      cursor = o.end;
+    }
+    if (cursor < half) {
+      const len = half - cursor;
+      addWallSegment(len, height, new THREE.Vector3(worldX, 0, cursor + len / 2), Math.PI / 2);
+    }
+  };
+
+  // ---------- BIGGER perimeter (N/W full) ----------
   const northLen = FLOOR_WIDTH + EXTRA_LENGTH;
-  addWallSegment(northLen, WALL_HEIGHT, new THREE.Vector3(0, 0, -halfD - EXTRA_LENGTH / 2), 0);
+  const eastLen  = FLOOR_DEPTH + EXTRA_LENGTH;
+  const northZ   = -halfD - EXTRA_LENGTH / 2;
+  const westX    = -halfW - EXTRA_LENGTH / 2;
 
-  // EAST wall (runs along Z), extended by +10 m
-  const eastLen = FLOOR_DEPTH + EXTRA_LENGTH;
-  addWallSegment(eastLen, WALL_HEIGHT, new THREE.Vector3(halfW + EXTRA_LENGTH / 2, 0, 0), Math.PI / 2);
+  // NORTH full
+  addWallSegment(northLen, WALL_HEIGHT, new THREE.Vector3(0, 0, northZ), 0);
+  // WEST full (rotated)
+  addWallSegment(eastLen, WALL_HEIGHT, new THREE.Vector3(westX, 0, 0), Math.PI / 2);
 
-  // WEST wall
-  addWallSegment(eastLen, WALL_HEIGHT, new THREE.Vector3(-halfW - EXTRA_LENGTH / 2, 0, 0), Math.PI / 2);
+  // ---------- SOUTH wall with ONE centered gate (INWARD) ----------
+  const southTotal = FLOOR_WIDTH + EXTRA_LENGTH;
+  const southDoorCenterX = 0; // centered on south wall
+  addWallWithOpeningsX(southTotal, WALL_HEIGHT, southZ, [
+    { centerX: southDoorCenterX, width: DOOR_WIDTH }
+  ]);
 
-  // SOUTH wall with centered door
-  const southZ = halfD + EXTRA_LENGTH / 2;
+  // SOUTH frames + label (placed at world Z = southZ)
+  const jambL_S = mkFrame(frameThickness, DOOR_HEIGHT);
+  jambL_S.position.set(southDoorCenterX - DOOR_WIDTH / 2, DOOR_HEIGHT / 2, southZ);
+  this.scene.add(jambL_S);
+  const jambR_S = mkFrame(frameThickness, DOOR_HEIGHT);
+  jambR_S.position.set(southDoorCenterX + DOOR_WIDTH / 2, DOOR_HEIGHT / 2, southZ);
+  this.scene.add(jambR_S);
+  const lintel_S = mkFrame(DOOR_WIDTH, frameThickness);
+  lintel_S.position.set(southDoorCenterX, DOOR_HEIGHT, southZ);
+  this.scene.add(lintel_S);
+  const threshold_S = new THREE.Mesh(new THREE.BoxGeometry(DOOR_WIDTH, 0.05, frameDepth), frameMat);
+  threshold_S.position.set(southDoorCenterX, 0.025, southZ);
+  threshold_S.receiveShadow = true;
+  this.scene.add(threshold_S);
 
-  // Keep the door centered relative to the floor span (looks best)
-  // Total south run is (FLOOR_WIDTH + EXTRA_LENGTH).
-  // Split into left + door + right, where left/right are symmetric.
-  const southTotalLen = FLOOR_WIDTH + EXTRA_LENGTH;
-  const sideLen = (southTotalLen - DOOR_WIDTH) / 2;
+  const makeLabel = (text: string) => {
+    const el = document.createElement('div');
+    el.textContent = text;
+    el.style.padding = '4px 8px';
+    el.style.borderRadius = '8px';
+    el.style.background = 'rgba(0,0,0,.65)';
+    el.style.color = '#fff';
+    el.style.fontWeight = '700';
+    el.style.fontSize = '12px';
+    return new CSS2DObject(el);
+  };
+  const lblIn = makeLabel('INWARD');
+  lblIn.position.set(southDoorCenterX, DOOR_HEIGHT + 0.5, southZ);
+  this.scene.add(lblIn);
 
-  // Left segment
-  addWallSegment(
-    sideLen, WALL_HEIGHT,
-    new THREE.Vector3(- (DOOR_WIDTH / 2 + sideLen / 2), 0, southZ),
-    0
-  );
+  // ---------- EAST wall with ONE centered gate (OUTWARD) ----------
+  const eastTotal = FLOOR_DEPTH + EXTRA_LENGTH;
+  const eastDoorCenterZ = 0; // centered along Z on east wall
+  addWallWithOpeningsZ(eastTotal, WALL_HEIGHT, eastX, [
+    { centerZ: eastDoorCenterZ, width: DOOR_WIDTH }
+  ]);
 
-  // Right segment
-  addWallSegment(
-    sideLen, WALL_HEIGHT,
-    new THREE.Vector3(  (DOOR_WIDTH / 2 + sideLen / 2), 0, southZ),
-    0
-  );
+  // EAST frames + label (rotate frames 90° so depth faces X)
+  const jambL_E = mkFrame(frameThickness, DOOR_HEIGHT);
+  jambL_E.rotation.y = Math.PI / 2;
+  jambL_E.position.set(eastX, DOOR_HEIGHT / 2, eastDoorCenterZ - DOOR_WIDTH / 2);
+  this.scene.add(jambL_E);
 
-  // Header above the door
-  const headerH = Math.max(0, WALL_HEIGHT - DOOR_HEIGHT);
-  if (headerH > 0) {
-    addWallSegment(
-      DOOR_WIDTH, headerH,
-      new THREE.Vector3(0, DOOR_HEIGHT, southZ),
-      0
-    );
-  }
+  const jambR_E = mkFrame(frameThickness, DOOR_HEIGHT);
+  jambR_E.rotation.y = Math.PI / 2;
+  jambR_E.position.set(eastX, DOOR_HEIGHT / 2, eastDoorCenterZ + DOOR_WIDTH / 2);
+  this.scene.add(jambR_E);
 
-  // ---------- Door frame visuals (kept from your original) ----------
-  const jambL = mkFrame(frameThickness, DOOR_HEIGHT);
-  jambL.position.set(-DOOR_WIDTH / 2, DOOR_HEIGHT / 2, southZ);
-  this.scene.add(jambL);
+  const lintel_E = mkFrame(DOOR_WIDTH, frameThickness);
+  lintel_E.rotation.y = Math.PI / 2;
+  lintel_E.position.set(eastX, DOOR_HEIGHT, eastDoorCenterZ);
+  this.scene.add(lintel_E);
 
-  const jambR = mkFrame(frameThickness, DOOR_HEIGHT);
-  jambR.position.set(DOOR_WIDTH / 2, DOOR_HEIGHT / 2, southZ);
-  this.scene.add(jambR);
+  // threshold for east: runs along Z, so use (frameDepth, height, DOOR_WIDTH)
+  const threshold_E = new THREE.Mesh(new THREE.BoxGeometry(frameDepth, 0.05, DOOR_WIDTH), frameMat);
+  threshold_E.position.set(eastX, 0.025, eastDoorCenterZ);
+  threshold_E.receiveShadow = true;
+  this.scene.add(threshold_E);
 
-  const lintel = mkFrame(DOOR_WIDTH, frameThickness);
-  lintel.position.set(0, DOOR_HEIGHT, southZ);
-  this.scene.add(lintel);
+  const lblOut = makeLabel('OUTWARD');
+  lblOut.position.set(eastX, DOOR_HEIGHT + 0.5, eastDoorCenterZ);
+  this.scene.add(lblOut);
 
-  const threshold = new THREE.Mesh(
-    new THREE.BoxGeometry(DOOR_WIDTH, 0.05, frameDepth),
-    frameMat
-  );
-  threshold.position.set(0, 0.025, southZ);
-  threshold.receiveShadow = true;
-  this.scene.add(threshold);
+  // ------------------------------------------------------------------
+  // -------------------- Better-looking container truck --------------
+  // ------------------------------------------------------------------
+
+  // helper: draw a black grid of lines to fake container panels (no textures)
+  const makePanelGrid = (w: number, h: number, cols: number, rows: number): THREE.LineSegments => {
+    const g = new THREE.BufferGeometry();
+    const verts: number[] = [];
+    const x0 = -w / 2, x1 =  w / 2;
+    const y0 =  0,     y1 =  h;
+
+    // Outer rectangle
+    verts.push(x0, y0, 0,  x1, y0, 0);
+    verts.push(x1, y0, 0,  x1, y1, 0);
+    verts.push(x1, y1, 0,  x0, y1, 0);
+    verts.push(x0, y1, 0,  x0, y0, 0);
+
+    // Vertical divisions
+    for (let i = 1; i < cols; i++) {
+      const x = x0 + (w * i) / cols;
+      verts.push(x, y0, 0,  x, y1, 0);
+    }
+    // Horizontal divisions
+    for (let j = 1; j < rows; j++) {
+      const y = y0 + (h * j) / rows;
+      verts.push(x0, y, 0,  x1, y, 0);
+    }
+
+    g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    const m = new THREE.LineBasicMaterial({ color: 0x111111, transparent: true, opacity: 0.85 });
+    return new THREE.LineSegments(g, m);
+  };
+
+  // Nicer container truck (low-poly, clean)
+  // const makeTruck = (trailerColor = 0xffffff, cabColor = 0xff7043) => {
+  //   const group = new THREE.Group();
+
+  //   // === Trailer (container) ===
+  //   const TRAIL_LEN = 8, TRAIL_H = 3, TRAIL_W = 3;
+  //   const trailer = new THREE.Mesh(
+  //     new THREE.BoxGeometry(TRAIL_LEN, TRAIL_H, TRAIL_W),
+  //     new THREE.MeshStandardMaterial({ color: trailerColor, roughness: 0.6, metalness: 0.2 })
+  //   );
+  //   trailer.position.set(2, TRAIL_H / 2, 0);
+  //   trailer.castShadow = true; trailer.receiveShadow = true;
+  //   group.add(trailer);
+
+  //   // Container panel lines (both sides + rear doors) — slight offsets to avoid z-fighting
+  //   const sideCols = 8, sideRows = 4;
+  //   const rearCols = 2, rearRows = 3;
+
+  //   const gridLeft = makePanelGrid(TRAIL_LEN - 0.1, TRAIL_H - 0.2, sideCols, sideRows);
+  //   gridLeft.position.set(trailer.position.x, trailer.position.y - TRAIL_H / 2, -TRAIL_W / 2 - 0.01);
+  //   group.add(gridLeft);
+
+  //   const gridRight = makePanelGrid(TRAIL_LEN - 0.1, TRAIL_H - 0.2, sideCols, sideRows);
+  //   gridRight.position.set(trailer.position.x, trailer.position.y - TRAIL_H / 2,  TRAIL_W / 2 + 0.01);
+  //   gridRight.rotation.y = Math.PI;
+  //   group.add(gridRight);
+
+  //   const gridRear = makePanelGrid(TRAIL_W - 0.2, TRAIL_H - 0.2, rearCols, rearRows);
+  //   gridRear.rotation.y = -Math.PI / 2;
+  //   gridRear.position.set(2 + TRAIL_LEN / 2 + 0.01, trailer.position.y - TRAIL_H / 2, 0);
+  //   group.add(gridRear);
+
+  //   // Rear door seam & handles
+  //   const seam = new THREE.Mesh(new THREE.BoxGeometry(0.02, TRAIL_H - 0.3, 0.01), new THREE.MeshStandardMaterial({ color: 0x222222 }));
+  //   seam.position.set(2 + TRAIL_LEN / 2 + 0.015, trailer.position.y, 0);
+  //   group.add(seam);
+
+  //   const handleMat = new THREE.MeshStandardMaterial({ color: 0x333333, metalness: 0.9, roughness: 0.3 });
+  //   const handle1 = new THREE.Mesh(new THREE.CylinderGeometry(0.03, 0.03, 0.5, 12), handleMat);
+  //   handle1.rotation.z = Math.PI / 2;
+  //   handle1.position.set(2 + TRAIL_LEN / 2 + 0.02, trailer.position.y + 0.2, 0.5);
+  //   const handle2 = handle1.clone(); handle2.position.z = -0.5;
+  //   group.add(handle1, handle2);
+
+  //   // Rear bumper + tail lights
+  //   const bumper = new THREE.Mesh(
+  //     new THREE.BoxGeometry(1.6, 0.15, 2.6),
+  //     new THREE.MeshStandardMaterial({ color: 0x555555, metalness: 0.6, roughness: 0.6 })
+  //   );
+  //   bumper.position.set(2 + TRAIL_LEN / 2 + 0.4, 0.4, 0);
+  //   group.add(bumper);
+
+  //   const tailMat = new THREE.MeshStandardMaterial({ emissive: 0xff3333, emissiveIntensity: 2, color: 0x330000 });
+  //   const tail1 = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.2, 0.2), tailMat);
+  //   tail1.position.set(2 + TRAIL_LEN / 2 + 0.2, 0.9, 1.0);
+  //   const tail2 = tail1.clone(); tail2.position.z = -1.0;
+  //   group.add(tail1, tail2);
+
+  //   // === Cab ===
+  //   const CAB_LEN = 3.2, CAB_H = 3.1, CAB_W = 2.9;
+  //   const cab = new THREE.Mesh(
+  //     new THREE.BoxGeometry(CAB_LEN, CAB_H, CAB_W),
+  //     new THREE.MeshStandardMaterial({ color: cabColor, roughness: 0.4, metalness: 0.3 })
+  //   );
+  //   cab.position.set(-4.4, CAB_H / 2, 0);
+  //   cab.castShadow = true; cab.receiveShadow = true;
+  //   group.add(cab);
+
+  //   // Windshield (slanted)
+  //   const windshield = new THREE.Mesh(
+  //     new THREE.PlaneGeometry(2.4, 1.2),
+  //     new THREE.MeshStandardMaterial({ color: 0xbfe9ff, transparent: true, opacity: 0.85, side: THREE.DoubleSide })
+  //   );
+  //   windshield.position.set(cab.position.x - CAB_LEN / 2 + 0.01, cab.position.y + 0.2, 0);
+  //   windshield.rotation.y = Math.PI / 2;
+  //   windshield.rotation.z = -Math.PI * 0.06;
+  //   group.add(windshield);
+
+  //   // Side windows
+  //   const sideWinMat = new THREE.MeshStandardMaterial({ color: 0x99d9f7, transparent: true, opacity: 0.75 });
+  //   const sideWinL = new THREE.Mesh(new THREE.PlaneGeometry(1.2, 0.9), sideWinMat);
+  //   sideWinL.position.set(cab.position.x, cab.position.y + 0.3, -CAB_W / 2 - 0.01);
+  //   const sideWinR = sideWinL.clone();
+  //   sideWinR.position.z =  CAB_W / 2 + 0.01;
+  //   sideWinR.rotation.y = Math.PI;
+  //   group.add(sideWinL, sideWinR);
+
+  //   // Grille + headlights
+  //   const grille = new THREE.Mesh(
+  //     new THREE.BoxGeometry(0.1, 1.0, 1.8),
+  //     new THREE.MeshStandardMaterial({ color: 0x222222, metalness: 0.8, roughness: 0.4 })
+  //   );
+  //   grille.position.set(cab.position.x - CAB_LEN / 2 - 0.05, cab.position.y + 0.2, 0);
+  //   group.add(grille);
+
+  //   const hlMat = new THREE.MeshStandardMaterial({ emissive: 0xffffcc, emissiveIntensity: 2, color: 0x222222 });
+  //   const headL = new THREE.Mesh(new THREE.SphereGeometry(0.18, 16, 16), hlMat);
+  //   headL.position.set(cab.position.x - CAB_LEN / 2 - 0.05, 1.0,  0.8);
+  //   const headR = headL.clone(); headR.position.z = -0.8;
+  //   group.add(headL, headR);
+
+  //   // Wheels (6) with rims
+  //   const wheelMat = new THREE.MeshStandardMaterial({ color: 0x1f1f1f, metalness: 0.4, roughness: 0.8 });
+  //   const rimMat   = new THREE.MeshStandardMaterial({ color: 0xc9c9c9, metalness: 1, roughness: 0.3 });
+  //   const wheelGeo = new THREE.CylinderGeometry(0.65, 0.65, 0.5, 22);
+  //   wheelGeo.rotateZ(Math.PI / 2);
+
+  //   const addWheel = (x: number, z: number) => {
+  //     const wheel = new THREE.Mesh(wheelGeo, wheelMat);
+  //     wheel.position.set(x, 0.65, z);
+  //     wheel.castShadow = true; group.add(wheel);
+  //     const rim = new THREE.Mesh(new THREE.CircleGeometry(0.33, 18), rimMat);
+  //     rim.rotation.y = Math.PI / 2;
+  //     rim.position.set(x, 0.65, z);
+  //     group.add(rim);
+  //   };
+
+  //   // Cab axle
+  //   addWheel(cab.position.x - 0.8,  1.4);
+  //   addWheel(cab.position.x - 0.8, -1.4);
+
+  //   // Trailer axles (two)
+  //   addWheel(trailer.position.x - 0.5,  1.4);
+  //   addWheel(trailer.position.x - 0.5, -1.4);
+  //   addWheel(trailer.position.x + 3.0,  1.4);
+  //   addWheel(trailer.position.x + 3.0, -1.4);
+
+  //   return group;
+  // };
+
+  // // Truck at SOUTH (INWARD) gate — outside, facing into the warehouse
+  // const truckSouth = makeTruck(0xffffff, 0xff7043);
+  // truckSouth.position.set(0, 0, southZ + 10);
+  // truckSouth.rotation.y = Math.PI;
+  // this.scene.add(truckSouth);
+
+  // // Truck at EAST (OUTWARD) gate — outside, facing west into the warehouse
+  // const truckEast = makeTruck(0xffffff, 0xffcc80);
+  // truckEast.position.set(eastX + 10, 0, 0);
+  // truckEast.rotation.y = -Math.PI / 2;
+  // this.scene.add(truckEast);
 }
 
 
@@ -989,6 +1243,9 @@ private addWarehouseWalls(): void {
     if (e.key === '0') this.setFilter('all');
     if (e.key === '1') this.setFilter('pallet');
     if (e.key === '2') this.setFilter('box');
+
+    if (e.key.toLowerCase() === 'f') this.fitAll();       // Fit whole scene
+    if (e.key.toLowerCase() === 'r') this.controls.reset(); // Reset camera
   }
 
   // ---------------- Resize & Cleanup ----------------
